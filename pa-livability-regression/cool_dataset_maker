@@ -1,0 +1,342 @@
+from io import BytesIO
+import zipfile
+import requests
+import pandas as pd
+
+# settings
+ACS_YEAR = 2024
+STATE_FIPS = "42"          # Pennsylvania
+STATE_NAME = "Pennsylvania"
+NUMBER_OF_PLACES = 250
+OUTPUT_FILE = f"pa_city_borough_livability_{NUMBER_OF_PLACES}_{ACS_YEAR}_acs5.csv"
+
+# Request a free Census API key at:
+# https://api.census.gov/data/key_signup.html
+# Activate the key using the email Census sends, then paste it below.
+CENSUS_API_KEY = "b2b11d3c3b673b63b1cb8c2a3b21b8250b9c01f8"
+
+ACS_API_URL = f"https://api.census.gov/data/{ACS_YEAR}/acs/acs5/profile"
+GAZETTEER_URL = (
+    "https://www2.census.gov/geo/docs/maps-data/data/gazetteer/"
+    f"{ACS_YEAR}_Gazetteer/{ACS_YEAR}_Gaz_place_national.zip"
+)
+
+# The profile variables below are available in the ACS 5-year Data Profiles.
+# Percentage estimates use the Census percentage fields (ending in PE).
+ESTIMATE_FIELDS = {
+    "DP05_0001E": "population",
+    "DP03_0062E": "median_household_income_usd",
+    "DP04_0134E": "median_gross_rent_usd_monthly",
+    "DP04_0089E": "median_owner_occupied_home_value_usd",
+    "DP03_0009PE": "unemployment_rate_pct",
+    "DP03_0025E": "mean_commute_time_minutes",
+    "DP02_0068PE": "bachelors_degree_or_higher_pct",
+    "DP03_0128PE": "poverty_rate_pct",
+    "DP03_0099PE": "uninsured_population_pct",
+    "DP04_0141PE": "renters_spending_30_to_34_9_pct",
+    "DP04_0142PE": "renters_spending_35_plus_pct",
+    "DP02_0154PE": "households_with_broadband_pct",
+    "DP04_0046PE": "owner_occupied_housing_pct",
+}
+
+MOE_FIELDS = {
+    "DP05_0001M": "population_moe",
+    "DP03_0062M": "median_household_income_moe",
+    "DP04_0134M": "median_gross_rent_moe",
+    "DP04_0089M": "median_home_value_moe",
+    "DP03_0009PM": "unemployment_rate_moe_pct_points",
+    "DP03_0025M": "mean_commute_time_moe_minutes",
+    "DP02_0068PM": "bachelors_degree_or_higher_moe_pct_points",
+    "DP03_0128PM": "poverty_rate_moe_pct_points",
+    "DP03_0099PM": "uninsured_population_moe_pct_points",
+    "DP02_0154PM": "broadband_pct_moe_pct_points",
+    "DP04_0046PM": "owner_occupied_pct_moe_pct_points",
+    "DP04_0141PM": "renters_30_to_34_9_moe_pct_points",
+    "DP04_0142PM": "renters_35_plus_moe_pct_points",
+}
+# obviously the number of categories has been shortened since, but i felt it necessary to upload the original code, without changes made, to reflect on it
+
+def get_json(url, params=None, timeout=90):
+    """Fetch JSON and display a useful message for HTTP or non-JSON errors."""
+    try:
+        response = requests.get(
+            url,
+            params=params,
+            timeout=timeout,
+            headers={"User-Agent": "PA-city-livability-dataset/1.0"},
+        )
+    except requests.exceptions.RequestException as error:
+        raise RuntimeError(
+            "Could not connect to the Census API. Check your internet connection. "
+            f"Original error: {error}"
+        ) from error
+
+    if not response.ok:
+        raise RuntimeError(
+            f"Census API request failed with HTTP {response.status_code}.\n"
+            f"Content-Type: {response.headers.get('Content-Type', 'not provided')}\n"
+            f"Response preview: {response.text[:1000]}"
+        )
+
+    try:
+        return response.json()
+    except ValueError as error:
+        preview = response.text[:1000].strip() or "<empty response body>"
+        raise RuntimeError(
+            "The Census API response was not valid JSON.\n"
+            f"HTTP status: {response.status_code}\n"
+            f"Content-Type: {response.headers.get('Content-Type', 'not provided')}\n"
+            f"Response preview: {preview}\n\n"
+            "Check that your Census API key is present, activated, and copied "
+            "correctly. Also check that the Census API is available."
+        ) from error
+
+
+def download_place_area():
+    """Download 2024 Gazetteer area and coordinate data for places.
+
+    Gazetteer headers can vary slightly in spelling/formatting between files.
+    Inspect the downloaded header and accept common longitude field aliases.
+    """
+    try:
+        response = requests.get(GAZETTEER_URL, timeout=90)
+        response.raise_for_status()
+    except requests.exceptions.RequestException as error:
+        raise RuntimeError(
+            "Could not download the Census Gazetteer place file. "
+            f"Check your internet connection. Original error: {error}"
+        ) from error
+
+    try:
+        with zipfile.ZipFile(BytesIO(response.content)) as archive:
+            text_files = [
+                name for name in archive.namelist()
+                if name.lower().endswith(".txt")
+            ]
+            if not text_files:
+                raise RuntimeError("No text file was found inside the Gazetteer ZIP.")
+
+            # Prefer the actual place Gazetteer file if the archive contains
+            # more than one text file.
+            place_files = [
+                name for name in text_files
+                if "gaz_place" in name.lower()
+            ]
+            text_file = place_files[0] if place_files else text_files[0]
+
+            # Read the header first so we can handle minor naming differences,
+            # such as INTPTLON versus INTPTLONG, or extra spaces/BOM characters.
+            with archive.open(text_file) as file_obj:
+                header = pd.read_csv(
+                    file_obj,
+                    sep="\t",
+                    nrows=0,
+                    encoding="utf-8-sig",
+                )
+
+            actual_columns = list(header.columns)
+            normalized_columns = {
+                str(column).replace("\ufeff", "").strip().upper(): column
+                for column in actual_columns
+            }
+
+            column_aliases = {
+                "GEOID": ["GEOID"],
+                "ALAND_SQMI": ["ALAND_SQMI"],
+                "AWATER_SQMI": ["AWATER_SQMI"],
+                "INTPTLAT": ["INTPTLAT", "LATITUDE", "LAT"],
+                # Census documentation normally uses INTPTLONG. Some files
+                # or mirrors may expose the shorter INTPTLON spelling.
+                "INTPTLONG": [
+                    "INTPTLONG", "INTPTLON", "INTPTLNG", "LONGITUDE", "LON"
+                ],
+            }
+
+            selected_columns = {}
+            missing_columns = []
+            for standard_name, aliases in column_aliases.items():
+                matching_name = next(
+                    (normalized_columns[alias] for alias in aliases
+                     if alias in normalized_columns),
+                    None,
+                )
+                if matching_name is None:
+                    missing_columns.append(standard_name)
+                else:
+                    selected_columns[standard_name] = matching_name
+
+            if missing_columns:
+                raise ValueError(
+                    "Could not identify required Gazetteer column(s): "
+                    f"{missing_columns}. Columns found in the file: "
+                    f"{actual_columns}"
+                )
+
+            # Reopen the ZIP member because the first read was only the header.
+            with archive.open(text_file) as file_obj:
+                areas = pd.read_csv(
+                    file_obj,
+                    sep="\t",
+                    dtype={selected_columns["GEOID"]: str},
+                    usecols=list(selected_columns.values()),
+                    encoding="utf-8-sig",
+                )
+
+            # Rename the original header labels to the standard names expected
+            # by the rest of the script.
+            areas = areas.rename(columns={
+                actual_name: standard_name
+                for standard_name, actual_name in selected_columns.items()
+            })
+
+    except (zipfile.BadZipFile, ValueError, KeyError, pd.errors.ParserError) as error:
+        raise RuntimeError(
+            "The Gazetteer download did not have the expected format. "
+            f"Original error: {error}"
+        ) from error
+
+    return areas.rename(columns={
+        "GEOID": "geoid",
+        "ALAND_SQMI": "land_area_sq_miles",
+        "AWATER_SQMI": "water_area_sq_miles",
+        "INTPTLAT": "latitude",
+        "INTPTLONG": "longitude",
+    })
+
+
+def main():
+    if not CENSUS_API_KEY.strip() or CENSUS_API_KEY == "PASTE_YOUR_CENSUS_API_KEY_HERE":
+        raise ValueError(
+            "A Census API key is required. Request a free key at "
+            "https://api.census.gov/data/key_signup.html, activate it, "
+            "and paste it into CENSUS_API_KEY near the top of this script."
+        )
+
+    api_fields = ["NAME"] + list(ESTIMATE_FIELDS) + list(MOE_FIELDS)
+    params = {
+        "get": ",".join(api_fields),
+        "for": "place:*",
+        "in": f"state:{STATE_FIPS}",
+        "key": CENSUS_API_KEY.strip(),
+    }
+
+    print(f"Downloading {ACS_YEAR} ACS 5-year place estimates for Pennsylvania...")
+    payload = get_json(ACS_API_URL, params=params)
+    if not isinstance(payload, list) or len(payload) < 2:
+        raise RuntimeError("Census API returned an unexpected response format.")
+
+    data = pd.DataFrame(payload[1:], columns=payload[0])
+
+    for field in list(ESTIMATE_FIELDS) + list(MOE_FIELDS):
+        data[field] = pd.to_numeric(data[field], errors="coerce")
+
+    data = data.rename(columns={**ESTIMATE_FIELDS, **MOE_FIELDS})
+    data["place_fips"] = data["place"].astype(str).str.zfill(5)
+    data["state_fips"] = data["state"].astype(str).str.zfill(2)
+    data["geoid"] = data["state_fips"] + data["place_fips"]
+
+    # Census place API names include the legal/statistical area descriptor.
+    # Keep incorporated PA municipal types only. This excludes CDPs and
+    # townships, so the sample consists only of cities and boroughs.
+    name_lower = data["NAME"].str.lower()
+    allowed_suffixes = (
+        " city, pennsylvania",
+        " borough, pennsylvania",
+    )
+    data = data[name_lower.str.endswith(allowed_suffixes, na=False)].copy()
+
+    if data.empty:
+        raise RuntimeError(
+            "No Pennsylvania incorporated cities or boroughs were found. "
+            "The Census API response or place-name format may have changed."
+        )
+
+    # Extract municipality name and type from the Census API NAME field.
+    data["place_name"] = data["NAME"].str.rsplit(",", n=1).str[0].str.strip()
+    data["place_type"] = data["place_name"].str.extract(
+        r"\b(city|borough)$", expand=False, flags=0
+    )
+    data["place_name"] = data["place_name"].str.replace(
+        r"\s+(city|borough)$", "", regex=True
+    )
+    data["state_name"] = STATE_NAME
+
+    # Percent of renter households with gross rent at or above 30% of income.
+    data["rent_burden_30_plus_pct"] = data[
+        ["renters_spending_30_to_34_9_pct", "renters_spending_35_plus_pct"]
+    ].sum(axis=1, min_count=2)
+
+    # Transparent affordability proxies. These are not household-level measures.
+    income = data["median_household_income_usd"].where(
+        data["median_household_income_usd"] > 0
+    )
+    data["annual_median_rent_to_median_income_proxy_pct"] = (
+        data["median_gross_rent_usd_monthly"] * 12 / income * 100
+    )
+    data["median_home_value_to_median_income_ratio"] = (
+        data["median_owner_occupied_home_value_usd"] / income
+    )
+
+    print("Downloading matching 2024 Census Gazetteer place areas and coordinates...")
+    areas = download_place_area()
+    data = data.merge(areas, on="geoid", how="left", validate="many_to_one")
+    data["population_density_per_sq_mile"] = (
+        data["population"] /
+        data["land_area_sq_miles"].where(data["land_area_sq_miles"] > 0)
+    )
+
+    # Select largest municipalities to match the 250-row national dataset.
+    data = data.sort_values("population", ascending=False, na_position="last")
+    if len(data) < NUMBER_OF_PLACES:
+        raise RuntimeError(
+            f"Only {len(data)} incorporated PA places were returned; "
+            f"{NUMBER_OF_PLACES} were requested. Lower NUMBER_OF_PLACES if needed."
+        )
+    data = data.head(NUMBER_OF_PLACES).copy()
+    data.insert(0, "population_rank_in_sample", range(1, len(data) + 1))
+    data["acs_year"] = ACS_YEAR
+    data["acs_product"] = f"2020-{ACS_YEAR} ACS 5-year Data Profile"
+
+    preferred_columns = [
+        "population_rank_in_sample", "place_name", "place_type", "state_name",
+        "geoid", "state_fips", "place_fips", "acs_year", "acs_product",
+        "population", "population_moe", "land_area_sq_miles",
+        "population_density_per_sq_mile", "latitude", "longitude",
+        "median_household_income_usd", "median_household_income_moe",
+        "median_gross_rent_usd_monthly", "median_gross_rent_moe",
+        "median_owner_occupied_home_value_usd", "median_home_value_moe",
+        "annual_median_rent_to_median_income_proxy_pct",
+        "median_home_value_to_median_income_ratio",
+        "unemployment_rate_pct", "unemployment_rate_moe_pct_points",
+        "mean_commute_time_minutes", "mean_commute_time_moe_minutes",
+        "bachelors_degree_or_higher_pct",
+        "bachelors_degree_or_higher_moe_pct_points",
+        "poverty_rate_pct", "poverty_rate_moe_pct_points",
+        "uninsured_population_pct", "uninsured_population_moe_pct_points",
+        "rent_burden_30_plus_pct", "renters_spending_30_to_34_9_pct",
+        "renters_spending_35_plus_pct", "renters_30_to_34_9_moe_pct_points",
+        "renters_35_plus_moe_pct_points", "owner_occupied_housing_pct",
+        "owner_occupied_pct_moe_pct_points", "households_with_broadband_pct",
+        "broadband_pct_moe_pct_points", "water_area_sq_miles",
+    ]
+    data = data[[column for column in preferred_columns if column in data.columns]]
+
+    data.to_csv(OUTPUT_FILE, index=False)
+
+    print("\nSUCCESS!")
+    print(f"Saved {len(data):,} Pennsylvania municipalities to: {OUTPUT_FILE}")
+    print(f"Dataset contains {len(data.columns)} columns.")
+    print("Included municipal types:")
+    print(data["place_type"].value_counts().to_string())
+    print("\nFirst 10 rows:")
+    print(data.head(10).to_string(index=False))
+
+    try:
+        from google.colab import files
+        files.download(OUTPUT_FILE)
+    except ImportError:
+        print(f"\nCSV is saved in the current folder: {OUTPUT_FILE}")
+
+
+if __name__ == "__main__":
+    main()
