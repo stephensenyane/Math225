@@ -1,0 +1,13 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+
+# outputs/ is committed on purpose so the figures show on GitHub
+
+# OS / editor
+.DS_Store
+.vscode/
+.idea/

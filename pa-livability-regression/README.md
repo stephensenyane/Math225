@@ -22,7 +22,9 @@ pa-livability-regression/
 ├── task5_adaptive_optimizers.py   # Momentum & Adam vs gradient descent
 ├── task6_standardization.py       # standardization study
 ├── task7_performance_comparison.py# table + bar chart of all methods
+├── toy_verification.py            # checks every method on synthetic data
 ├── correlation_matrix_pure.py     # correlation matrix without NumPy (bonus)
+├── reports/                       # main report + code report (Word)
 ├── outputs/                       # created on run: figures + ranking CSV
 ├── requirements.txt
 └── README.md
